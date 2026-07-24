@@ -1,0 +1,74 @@
+name: Build & Release APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version tag (e.g. v1.0.0)'
+        required: true
+        type: string
+
+# contents: write lets the built-in GITHUB_TOKEN create a Release on THIS repo —
+# no PAT needed (unlike Forgecast, which publishes cross-repo to forgecast-releases).
+permissions:
+  contents: write
+
+jobs:
+  build-release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Build debug APK
+        run: chmod +x gradlew && ./gradlew assembleDebug
+
+      - name: Rename APK
+        run: |
+          VERSION="${{ inputs.version }}"
+          cp app/build/outputs/apk/debug/app-debug.apk "LogPortal-${VERSION#v}.apk"
+
+      - name: Write release notes
+        run: |
+          VERSION="${{ inputs.version }}"
+          cat > release-notes.md << NOTES
+          ## Download
+
+          | Platform | File | Notes |
+          |----------|------|-------|
+          | **Android** | \`LogPortal-${VERSION#v}.apk\` | Android 8+ (API 26) |
+
+          ## Before you install
+
+          > **Early developer release.** LogPortal is a small indie tool — the APK
+          > is sideloaded and not on the Google Play Store.
+
+          Download the \`.apk\` on your Android phone and open it. You'll need to
+          allow installs from unknown sources for your browser or file manager.
+          On first launch, grant the battery-optimization exemption so capture
+          stays alive 24/7.
+
+          ## What's LogPortal?
+
+          A native Android app that captures logcat 24/7 to on-device SQLite —
+          per-app capture configs, flags, and a local HTTP API on port 9191.
+          Built as the logging companion for [Forgecast](https://forgecast.dev),
+          but useful on its own. See the [README](../../blob/main/README.md).
+          NOTES
+
+      - name: Create release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="${{ inputs.version }}"
+          gh release create "$VERSION" \
+            --title "LogPortal $VERSION" \
+            --notes-file release-notes.md \
+            LogPortal-*.apk
