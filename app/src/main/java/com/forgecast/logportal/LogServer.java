@@ -296,11 +296,29 @@ public class LogServer extends NanoHTTPD {
         return r;
     }
 
+    /**
+     * How long the store may go without a new line before capture is treated as stalled.
+     * Generous on purpose: a quiet app legitimately logs nothing for minutes, and calling that
+     * "down" would be its own kind of lie.
+     */
+    private static final long CAPTURE_STALE_MS = 15 * 60 * 1000L;
+
     private Response handleGetStats() throws Exception {
         JSONObject json = new JSONObject();
         json.put("totalLogs", db.getCount());
         json.put("oldestTimestamp", db.getOldestTimestamp());
-        json.put("active", reader.isRunning());
+
+        // "active" now means CAPTURE IS WORKING, not "a thread object exists". The old meaning
+        // reported healthy while nothing was being stored, which is the most expensive kind of
+        // wrong: it looks like an answer. readerRunning keeps the raw thread state for anyone
+        // who genuinely wants it, and lastInsertAt/staleSeconds let a caller judge for itself.
+        long newest = db.getNewestTimestamp();
+        long staleMs = newest > 0 ? Math.max(0, System.currentTimeMillis() - newest) : -1;
+        boolean running = reader.isRunning();
+        json.put("readerRunning", running);
+        json.put("lastInsertAt", newest);
+        json.put("staleSeconds", staleMs < 0 ? -1 : staleMs / 1000);
+        json.put("active", running && newest > 0 && staleMs <= CAPTURE_STALE_MS);
         json.put("filter", reader.getFilter());
 
         JSONArray configs = new JSONArray();
@@ -323,7 +341,14 @@ public class LogServer extends NanoHTTPD {
 
     private Response handleGetStatus() throws Exception {
         JSONObject json = new JSONObject();
-        json.put("active", reader.isRunning());
+        // Same redefinition as /stats — the two must not disagree about what "active" means.
+        long newest = db.getNewestTimestamp();
+        long staleMs = newest > 0 ? Math.max(0, System.currentTimeMillis() - newest) : -1;
+        boolean running = reader.isRunning();
+        json.put("readerRunning", running);
+        json.put("lastInsertAt", newest);
+        json.put("staleSeconds", staleMs < 0 ? -1 : staleMs / 1000);
+        json.put("active", running && newest > 0 && staleMs <= CAPTURE_STALE_MS);
         json.put("filter", reader.getFilter());
         json.put("buffered", db.getCount());
         json.put("startedAt", reader.getStartedAt());

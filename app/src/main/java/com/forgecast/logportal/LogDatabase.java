@@ -417,6 +417,22 @@ public class LogDatabase extends SQLiteOpenHelper {
         return ts;
     }
 
+    /**
+     * Newest captured log time, or 0 when the store is empty.
+     *
+     * This is the only honest liveness signal the store can give: a reader THREAD being alive
+     * says nothing about whether anything is actually landing. /stats reported active=true with
+     * totalLogs=0 for an unknown stretch, which read as "healthy" and sent a debugging session
+     * chasing the wrong layer.
+     */
+    public long getNewestTimestamp() {
+        Cursor c = getReadableDatabase().rawQuery("SELECT MAX(timestamp) FROM logs", null);
+        c.moveToFirst();
+        long ts = c.isNull(0) ? 0 : c.getLong(0);
+        c.close();
+        return ts;
+    }
+
     public long getDatabaseSize(Context context) {
         return context.getDatabasePath(DB_NAME).length();
     }
