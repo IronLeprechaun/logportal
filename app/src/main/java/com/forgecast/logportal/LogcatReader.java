@@ -11,6 +11,7 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Captures logcat from one or more parallel logcat processes:
@@ -38,6 +39,7 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
 
     /** Active runners keyed by either {@link #TAG_RUNNER_KEY} or a config name. */
     private final Map<String, Runner> runners = new HashMap<>();
+    private final RunnerWatchdog watchdog = new RunnerWatchdog();
     private long startedAt = 0;
 
     public LogcatReader(Context context, LogDatabase db, ConfigStore configStore) {
@@ -78,7 +80,10 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
                 else if (!sameConfig(runners.get(key), wantPackageRunners.get(key))) toStop.add(key);
             }
         }
-        for (String key : toStop) stopRunner(key);
+        for (String key : toStop) {
+            stopRunner(key);
+            watchdog.forget(key);
+        }
 
         // Start needed runners
         if (wantTagRunner && !runners.containsKey(TAG_RUNNER_KEY)) {
@@ -95,8 +100,44 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
 
     public synchronized void stop() {
         List<String> keys = new ArrayList<>(runners.keySet());
-        for (String key : keys) stopRunner(key);
+        for (String key : keys) {
+            stopRunner(key);
+            watchdog.forget(key);
+        }
         startedAt = 0;
+    }
+
+    /**
+     * Restart any runner whose logcat process or thread has ended, subject to
+     * {@link RunnerWatchdog} backoff. Called every
+     * {@link RunnerWatchdog#CHECK_INTERVAL_MS} by LogcatService.
+     */
+    public synchronized void checkRunners(long now) {
+        List<String> dead = new ArrayList<>();
+        for (Map.Entry<String, Runner> e : runners.entrySet()) {
+            Runner r = e.getValue();
+            if (!r.runFlag.get() || !r.thread.isAlive()) dead.add(e.getKey());
+        }
+        for (String key : dead) {
+            Runner r = runners.get(key);
+            long endedAt = r.endedAt.get();
+            long ranFor = (endedAt > 0 ? endedAt : now) - r.launchedAt;
+            if (!watchdog.shouldRestart(key, ranFor, now)) continue;
+            android.util.Log.w("LogPortal", "Runner '" + key + "' died after "
+                + ranFor + " ms, restarting");
+            stopRunner(key);
+            watchdog.recordRestart(key, now);
+            if (TAG_RUNNER_KEY.equals(key)) {
+                startTagRunner();
+                continue;
+            }
+            for (ConfigStore.Config c : configStore.getEnabled()) {
+                if (c.isPackageMode() && c.name.equals(key)) {
+                    startPackageRunner(c);
+                    break;
+                }
+            }
+        }
     }
 
     @Override
@@ -167,6 +208,7 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
         try {
             final Process process = Runtime.getRuntime().exec(cmd.toArray(new String[0]));
             final AtomicBoolean runFlag = new AtomicBoolean(true);
+            final AtomicLong endedAt = new AtomicLong(0);
 
             Thread thread = new Thread(() -> {
                 List<LogDatabase.ParsedLog> batch = new ArrayList<>();
@@ -214,6 +256,7 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
                 } catch (Exception e) {
                     android.util.Log.e("LogPortal", "Runner '" + key + "' thread died", e);
                 } finally {
+                    endedAt.set(System.currentTimeMillis());
                     runFlag.set(false);
                     try { process.destroy(); } catch (Exception ignored) {}
                 }
@@ -225,6 +268,8 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
             r.process = process;
             r.thread = thread;
             r.runFlag = runFlag;
+            r.launchedAt = System.currentTimeMillis();
+            r.endedAt = endedAt;
             r.description = description;
             r.configOwner = singleConfigOwner;
             return r;
@@ -265,6 +310,8 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
         Process process;
         Thread thread;
         AtomicBoolean runFlag;
+        long launchedAt;
+        AtomicLong endedAt; // 0 while the runner thread is alive
         String description;
         String configOwner; // null for tag-runner
     }

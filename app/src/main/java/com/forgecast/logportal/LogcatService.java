@@ -72,6 +72,16 @@ public class LogcatService extends Service {
             }
         });
 
+        // Restart logcat runners that died (logd restart, killed child, read error)
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                if (!running) return;
+                reader.checkRunners(System.currentTimeMillis());
+                handler.postDelayed(this, RunnerWatchdog.CHECK_INTERVAL_MS);
+            }
+        }, RunnerWatchdog.CHECK_INTERVAL_MS);
+
         // Per-config purge + legacy global purge every hour
         handler.post(new Runnable() {
             @Override
