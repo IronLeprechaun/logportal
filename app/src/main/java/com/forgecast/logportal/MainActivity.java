@@ -29,6 +29,7 @@ import androidx.core.app.ActivityCompat;
 
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -46,6 +47,8 @@ public class MainActivity extends AppCompatActivity {
     private Handler handler;
     private LogDatabase localDb;
     private ConfigStore localConfigStore;
+    private static final long ACCESS_PROMPT_COOLDOWN_MS = 60 * 1000;
+    private static long lastAccessPromptAt = 0;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -131,6 +134,7 @@ public class MainActivity extends AppCompatActivity {
         configList.removeAllViews();
         List<ConfigStore.Config> configs = localConfigStore.getAll();
         Map<String, LogDatabase.ConfigStats> statsByName = localDb.getStatsPerConfig();
+        Map<String, CaptureHealth.State> states = captureStates();
 
         if (configs.isEmpty()) {
             TextView empty = new TextView(this);
@@ -143,11 +147,31 @@ public class MainActivity extends AppCompatActivity {
         }
 
         for (ConfigStore.Config c : configs) {
-            configList.addView(buildConfigCard(c, statsByName.get(c.name)));
+            configList.addView(buildConfigCard(c, statsByName.get(c.name), states.get(c.name)));
         }
     }
 
-    private View buildConfigCard(ConfigStore.Config c, LogDatabase.ConfigStats stats) {
+    /** Per-config capture state, empty when the service is not running. */
+    private Map<String, CaptureHealth.State> captureStates() {
+        Map<String, CaptureHealth.State> out = new HashMap<>();
+        LogcatReader r = LogcatService.reader;
+        if (!LogcatService.running || r == null) return out;
+        for (CaptureHealth.Input in : r.snapshot()) out.put(in.name, CaptureHealth.stateOf(in));
+        return out;
+    }
+
+    private static int colorFor(CaptureHealth.State s) {
+        switch (s) {
+            case CAPTURING: return 0xFF4CAF50;
+            case QUIET: return 0xFF8BC34A;
+            case DORMANT: return 0xFFFFC107;
+            case DISABLED: return 0xFF888888;
+            default: return 0xFFFF5722;
+        }
+    }
+
+    private View buildConfigCard(ConfigStore.Config c, LogDatabase.ConfigStats stats,
+                                 CaptureHealth.State state) {
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setPadding(20, 16, 20, 16);
@@ -193,11 +217,24 @@ public class MainActivity extends AppCompatActivity {
 
         card.addView(row1);
 
-        // Row 2: filter mode (package or tags)
+        // Row 2: what capture is really doing for this config
+        TextView stateLine = new TextView(this);
+        stateLine.setTextSize(14);
+        stateLine.setPadding(0, 8, 0, 0);
+        if (state != null) {
+            stateLine.setText(state.label());
+            stateLine.setTextColor(colorFor(state));
+        } else {
+            stateLine.setText(c.enabled ? "Not capturing (service stopped)" : "Disabled");
+            stateLine.setTextColor(c.enabled ? 0xFFFF5722 : 0xFF888888);
+        }
+        card.addView(stateLine);
+
+        // Row 3: filter mode (package or tags)
         TextView filterLine = new TextView(this);
-        filterLine.setTextColor(0xFF4CAF50);
+        filterLine.setTextColor(0xFFBBBBBB);
         filterLine.setTextSize(13);
-        filterLine.setPadding(0, 8, 0, 4);
+        filterLine.setPadding(0, 4, 0, 4);
         if (c.isPackageMode()) {
             filterLine.setText("Package: " + c.packageName);
         } else if (!c.tags.isEmpty()) {
@@ -207,7 +244,7 @@ public class MainActivity extends AppCompatActivity {
         }
         card.addView(filterLine);
 
-        // Row 3: retention + stats
+        // Row 4: retention + stats
         TextView retentionLine = new TextView(this);
         retentionLine.setTextColor(0xFF888888);
         retentionLine.setTextSize(12);
@@ -441,6 +478,7 @@ public class MainActivity extends AppCompatActivity {
     @Override
     protected void onResume() {
         super.onResume();
+        retryBlindCapture();
         refreshConfigList();
         updateUI();
         handler.post(uiUpdater);
@@ -455,11 +493,30 @@ public class MainActivity extends AppCompatActivity {
     private final Runnable uiUpdater = new Runnable() {
         @Override
         public void run() {
+            retryBlindCapture();
             updateUI();
             refreshConfigList();
             handler.postDelayed(this, 2000);
         }
     };
+
+    /**
+     * Android only shows its "allow access to all device logs" prompt for a logcat started
+     * while LogPortal is on screen. If capture went blind (after a reboot the boot start runs
+     * in the background), relaunch the blind runners while we are visible so the prompt can
+     * appear. Android remembers a decline for about a minute, so this retries once a minute
+     * while the screen stays open; the same cooldown keeps "Don't allow" from re-prompting
+     * the instant the prompt closes and resumes us.
+     */
+    private void retryBlindCapture() {
+        LogcatReader r = LogcatService.reader;
+        if (!LogcatService.running || r == null) return;
+        long now = System.currentTimeMillis();
+        if (r.getAccess() != CaptureHealth.Access.BLIND) return;
+        if (now - lastAccessPromptAt < ACCESS_PROMPT_COOLDOWN_MS) return;
+        lastAccessPromptAt = now;
+        r.restartBlind();
+    }
 
     private void requestNotificationPermissionAndStart() {
         if (Build.VERSION.SDK_INT >= 33 &&
@@ -499,8 +556,20 @@ public class MainActivity extends AppCompatActivity {
         LogDatabase d = (LogcatService.db != null) ? LogcatService.db : localDb;
         long logCount = d != null ? d.getCount() : 0;
 
-        statusText.setText(isRunning ? "Running" : "Stopped");
-        statusText.setTextColor(isRunning ? 0xFF4CAF50 : 0xFFFF5722);
+        LogcatReader r = LogcatService.reader;
+        if (isRunning && r != null) {
+            CaptureHealth.Summary s = r.summary();
+            statusText.setText(s.headline);
+            int color;
+            if (s.enabled == 0) color = 0xFF888888;
+            else if (s.allHealthy) color = 0xFF4CAF50;
+            else if (s.healthy > 0) color = 0xFFFFC107;
+            else color = 0xFFFF5722;
+            statusText.setTextColor(color);
+        } else {
+            statusText.setText("Stopped");
+            statusText.setTextColor(0xFFFF5722);
+        }
         lineCountText.setText(logCount + " logs stored");
         serverInfoText.setText("http://localhost:" + LogcatService.PORT);
         toggleButton.setText(isRunning ? "Stop" : "Start");

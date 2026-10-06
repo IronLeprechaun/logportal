@@ -318,7 +318,8 @@ public class LogServer extends NanoHTTPD {
         json.put("readerRunning", running);
         json.put("lastInsertAt", newest);
         json.put("staleSeconds", staleMs < 0 ? -1 : staleMs / 1000);
-        json.put("active", running && newest > 0 && staleMs <= CAPTURE_STALE_MS);
+        json.put("active", running && newest > 0 && staleMs <= CAPTURE_STALE_MS
+            && reader.getAccess() != CaptureHealth.Access.BLIND);
         json.put("filter", reader.getFilter());
 
         JSONArray configs = new JSONArray();
@@ -355,8 +356,35 @@ public class LogServer extends NanoHTTPD {
         long startedAt = reader.getStartedAt();
         json.put("uptime", startedAt > 0 ? (System.currentTimeMillis() - startedAt) / 1000 : 0);
 
+        // Per-config truth, the same state the app screen and the notification show.
+        CaptureHealth.Access access = reader.getAccess();
+        List<CaptureHealth.Input> health = reader.snapshot();
+        CaptureHealth.Summary summary = CaptureHealth.summarize(health);
+        if (access == CaptureHealth.Access.BLIND) json.put("active", false);
+        JSONObject capture = new JSONObject();
+        capture.put("headline", summary.headline);
+        capture.put("enabled", summary.enabled);
+        capture.put("healthy", summary.healthy);
+        capture.put("allHealthy", summary.allHealthy);
+        capture.put("logAccess", access.name().toLowerCase());
+        capture.put("logAccessCheckedAt", reader.getAccessCheckedAt());
+        json.put("capture", capture);
+
+        Map<String, CaptureHealth.Input> byName = new HashMap<>();
+        for (CaptureHealth.Input in : health) byName.put(in.name, in);
         JSONArray configs = new JSONArray();
-        for (ConfigStore.Config c : configStore.getAll()) configs.put(configToJson(c));
+        for (ConfigStore.Config c : configStore.getAll()) {
+            JSONObject co = configToJson(c);
+            CaptureHealth.Input in = byName.get(c.name);
+            if (in != null) {
+                co.put("state", CaptureHealth.stateOf(in).name().toLowerCase());
+                co.put("runnerAlive", in.runnerAlive);
+                co.put("dormant", in.dormant);
+                co.put("linesSinceStart", in.linesSinceStart);
+                co.put("lastLineAt", in.lastLineAt);
+            }
+            configs.put(co);
+        }
         json.put("configs", configs);
         return ok(json);
     }

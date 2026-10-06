@@ -8,8 +8,13 @@ import java.io.InputStreamReader;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -41,6 +46,18 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
     private final Map<String, Runner> runners = new HashMap<>();
     private final RunnerWatchdog watchdog = new RunnerWatchdog();
     private long startedAt = 0;
+
+    /** Package configs whose package is not installed. Retried on every watchdog check. */
+    private final Set<String> dormant = new HashSet<>();
+    /** Lines stored per config since that config's runner last started, and when the last one landed. */
+    private final Map<String, AtomicLong> linesSinceStart = new ConcurrentHashMap<>();
+    private final Map<String, AtomicLong> lastLineAt = new ConcurrentHashMap<>();
+
+    /** Last answer from the log access probe, for /status. */
+    private volatile CaptureHealth.Access lastProbe = CaptureHealth.Access.UNKNOWN;
+    private volatile long lastProbeAt = 0;
+    private final ExecutorService probeExecutor = Executors.newSingleThreadExecutor();
+    private final AtomicBoolean probeQueued = new AtomicBoolean(false);
 
     public LogcatReader(Context context, LogDatabase db, ConfigStore configStore) {
         this.context = context.getApplicationContext();
@@ -84,18 +101,20 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
             stopRunner(key);
             watchdog.forget(key);
         }
+        dormant.retainAll(wantPackageRunners.keySet());
 
         // Start needed runners
         if (wantTagRunner && !runners.containsKey(TAG_RUNNER_KEY)) {
-            startTagRunner();
+            startTagRunner(0);
         }
         for (Map.Entry<String, ConfigStore.Config> e : wantPackageRunners.entrySet()) {
             if (!runners.containsKey(e.getKey())) {
-                startPackageRunner(e.getValue());
+                startPackageRunner(e.getValue(), 0);
             }
         }
 
         if (!runners.isEmpty()) startedAt = System.currentTimeMillis();
+        probeAccess();
     }
 
     public synchronized void stop() {
@@ -104,7 +123,26 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
             stopRunner(key);
             watchdog.forget(key);
         }
+        dormant.clear();
         startedAt = 0;
+    }
+
+    /**
+     * Relaunch the runners logd blinded. Called while LogPortal is on screen: a logcat started
+     * while the app is the top activity is what lets Android show its "allow access to all
+     * device logs" prompt. Restarted runners pass -T so lines already stored are not stored
+     * twice.
+     */
+    public synchronized void restartBlind() {
+        Map<String, Long> since = new HashMap<>();
+        for (Map.Entry<String, Runner> e : runners.entrySet()) {
+            if (e.getValue().access == CaptureHealth.Access.BLIND) {
+                since.put(e.getKey(), runnerLastLineAt(e.getKey()));
+            }
+        }
+        for (String key : since.keySet()) stopRunner(key);
+        for (Map.Entry<String, Long> e : since.entrySet()) relaunch(e.getKey(), e.getValue());
+        probeAccess();
     }
 
     /**
@@ -125,19 +163,116 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
             if (!watchdog.shouldRestart(key, ranFor, now)) continue;
             android.util.Log.w("LogPortal", "Runner '" + key + "' died after "
                 + ranFor + " ms, restarting");
+            long since = runnerLastLineAt(key);
             stopRunner(key);
             watchdog.recordRestart(key, now);
-            if (TAG_RUNNER_KEY.equals(key)) {
-                startTagRunner();
-                continue;
-            }
-            for (ConfigStore.Config c : configStore.getEnabled()) {
-                if (c.isPackageMode() && c.name.equals(key)) {
-                    startPackageRunner(c);
-                    break;
-                }
+            relaunch(key, since);
+        }
+
+        // A package that was not installed may be now.
+        for (ConfigStore.Config c : configStore.getEnabled()) {
+            if (c.isPackageMode() && dormant.contains(c.name) && !runners.containsKey(c.name)) {
+                startPackageRunner(c, 0);
             }
         }
+
+        probeAccess();
+    }
+
+    private void relaunch(String key, long sinceMs) {
+        if (TAG_RUNNER_KEY.equals(key)) {
+            startTagRunner(sinceMs);
+            return;
+        }
+        for (ConfigStore.Config c : configStore.getEnabled()) {
+            if (c.isPackageMode() && c.name.equals(key)) {
+                startPackageRunner(c, sinceMs);
+                return;
+            }
+        }
+    }
+
+    /** Newest stored line across the configs a runner feeds, 0 if none. */
+    private long runnerLastLineAt(String key) {
+        if (!TAG_RUNNER_KEY.equals(key)) return counter(lastLineAt, key).get();
+        long newest = 0;
+        for (ConfigStore.Config c : configStore.getEnabled()) {
+            if (!c.isPackageMode()) newest = Math.max(newest, counter(lastLineAt, c.name).get());
+        }
+        return newest;
+    }
+
+    private static AtomicLong counter(Map<String, AtomicLong> m, String name) {
+        AtomicLong v = m.get(name);
+        if (v == null) {
+            m.putIfAbsent(name, new AtomicLong(0));
+            v = m.get(name);
+        }
+        return v;
+    }
+
+    /**
+     * Find out what log access logd gave the runners launched since the last probe, off the
+     * main thread. Only runs when such runners exist: Android caches each decision for about a
+     * minute, so probing on a timer from the background would keep re-declining and keep the
+     * prompt from ever showing. A probe started together with a runner gets the same answer,
+     * and while the prompt is up it waits for the same tap.
+     */
+    public void probeAccess() {
+        if (!probeQueued.compareAndSet(false, true)) return;
+        probeExecutor.execute(() -> {
+            probeQueued.set(false);
+            List<Runner> pending = new ArrayList<>();
+            synchronized (this) {
+                for (Runner r : runners.values()) {
+                    if (r.access == CaptureHealth.Access.UNKNOWN) pending.add(r);
+                }
+            }
+            if (pending.isEmpty()) return;
+            CaptureHealth.Access result = LogAccessProbe.run(android.os.Process.myUid());
+            if (result == CaptureHealth.Access.UNKNOWN) return;
+            lastProbe = result;
+            lastProbeAt = System.currentTimeMillis();
+            for (Runner r : pending) r.access = result;
+            android.util.Log.i("LogPortal", "Log access for " + pending.size()
+                + " new runner(s): " + result);
+        });
+    }
+
+    /** BLIND if any live runner is blind, else the last probe's answer. */
+    public synchronized CaptureHealth.Access getAccess() {
+        for (Runner r : runners.values()) {
+            if (r.access == CaptureHealth.Access.BLIND && r.runFlag.get() && r.thread.isAlive()) {
+                return CaptureHealth.Access.BLIND;
+            }
+        }
+        return lastProbe == CaptureHealth.Access.BLIND ? CaptureHealth.Access.UNKNOWN : lastProbe;
+    }
+
+    public long getAccessCheckedAt() {
+        return lastProbeAt;
+    }
+
+    /** One health input per config, enabled or not, for the screen, notification and /status. */
+    public synchronized List<CaptureHealth.Input> snapshot() {
+        Runner tagRunner = runners.get(TAG_RUNNER_KEY);
+        List<CaptureHealth.Input> out = new ArrayList<>();
+        for (ConfigStore.Config c : configStore.getAll()) {
+            CaptureHealth.Input in = new CaptureHealth.Input(c.name, c.enabled);
+            Runner r = c.isPackageMode() ? runners.get(c.name) : tagRunner;
+            in.dormant = c.isPackageMode() && dormant.contains(c.name);
+            in.hasRunner = r != null && (c.isPackageMode() || !c.tags.isEmpty());
+            in.runnerAlive = r != null && r.runFlag.get() && r.thread.isAlive();
+            in.access = r != null ? r.access : CaptureHealth.Access.UNKNOWN;
+            in.linesSinceStart = counter(linesSinceStart, c.name).get();
+            in.lastLineAt = counter(lastLineAt, c.name).get();
+            out.add(in);
+        }
+        return out;
+    }
+
+    public CaptureHealth.Summary summary() {
+        return CaptureHealth.summarize(snapshot());
     }
 
     @Override
@@ -145,8 +280,12 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
         start(false);
     }
 
+    /** True if at least one runner's logcat thread is still alive. */
     public synchronized boolean isRunning() {
-        return !runners.isEmpty();
+        for (Runner r : runners.values()) {
+            if (r.runFlag.get() && r.thread.isAlive()) return true;
+        }
+        return false;
     }
 
     public synchronized long getStartedAt() {
@@ -165,7 +304,12 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
 
     // ===== runner lifecycle =====
 
-    private void startTagRunner() {
+    /**
+     * @param sinceMs if > 0, only lines newer than this (logcat -T) so a restart does not
+     *        re-store the whole ring buffer. 0 reads the buffer from the start, which is
+     *        what recovers the lines logged while capture was blind.
+     */
+    private void startTagRunner(long sinceMs) {
         List<String> tags = configStore.getUnionTags();
         if (tags.isEmpty()) return;
 
@@ -173,29 +317,62 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
         cmd.add("logcat");
         cmd.add("-v");
         cmd.add("threadtime");
+        addSince(cmd, sinceMs);
         for (String tag : tags) cmd.add(tag + ":V");
         cmd.add("*:S");
 
+        for (ConfigStore.Config c : configStore.getEnabled()) {
+            if (!c.isPackageMode()) counter(linesSinceStart, c.name).set(0);
+        }
         Runner r = launchRunner(TAG_RUNNER_KEY, cmd, "tags=" + String.join(",", tags), null);
         if (r != null) runners.put(TAG_RUNNER_KEY, r);
     }
 
-    private void startPackageRunner(ConfigStore.Config c) {
+    private void startPackageRunner(ConfigStore.Config c, long sinceMs) {
         int uid = resolveUid(c.packageName);
         if (uid < 0) {
-            android.util.Log.w("LogPortal", "Cannot resolve UID for package "
-                + c.packageName + " — config '" + c.name + "' is dormant");
+            if (dormant.add(c.name)) {
+                android.util.Log.w("LogPortal", "Cannot resolve UID for package "
+                    + c.packageName + " — config '" + c.name + "' is dormant");
+            }
             return;
+        }
+        if (dormant.remove(c.name)) {
+            android.util.Log.i("LogPortal", "Package " + c.packageName + " is installed now, "
+                + "starting config '" + c.name + "'");
         }
         List<String> cmd = new ArrayList<>();
         cmd.add("logcat");
         cmd.add("-v");
         cmd.add("threadtime");
+        addSince(cmd, sinceMs);
         cmd.add("--uid=" + uid);
 
+        counter(linesSinceStart, c.name).set(0);
         Runner r = launchRunner(c.name, cmd,
             "package=" + c.packageName + " uid=" + uid, c.name);
         if (r != null) runners.put(c.name, r);
+    }
+
+    private static void addSince(List<String> cmd, long sinceMs) {
+        if (sinceMs <= 0) return;
+        cmd.add("-T");
+        cmd.add(String.format(java.util.Locale.US, "%d.%03d", sinceMs / 1000, sinceMs % 1000));
+    }
+
+    private void countStored(List<LogDatabase.ParsedLog> batch) {
+        long now = System.currentTimeMillis();
+        Map<String, Integer> perConfig = new HashMap<>();
+        for (LogDatabase.ParsedLog p : batch) {
+            for (String name : p.matchedConfigs) {
+                Integer n = perConfig.get(name);
+                perConfig.put(name, n == null ? 1 : n + 1);
+            }
+        }
+        for (Map.Entry<String, Integer> e : perConfig.entrySet()) {
+            counter(linesSinceStart, e.getKey()).addAndGet(e.getValue());
+            counter(lastLineAt, e.getKey()).set(now);
+        }
     }
 
     /**
@@ -244,14 +421,14 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
                         boolean sizeFlush = batch.size() >= BATCH_SIZE;
                         boolean timeFlush = (now - lastFlush) >= FLUSH_INTERVAL_MS && !batch.isEmpty();
                         if (sizeFlush || timeFlush) {
-                            try { db.insertAttributedBatch(batch); }
+                            try { db.insertAttributedBatch(batch); countStored(batch); }
                             catch (Exception e) { android.util.Log.e("LogPortal", "DB insert failed", e); }
                             batch.clear();
                             lastFlush = now;
                         }
                     }
                     if (!batch.isEmpty()) {
-                        try { db.insertAttributedBatch(batch); } catch (Exception ignored) {}
+                        try { db.insertAttributedBatch(batch); countStored(batch); } catch (Exception ignored) {}
                     }
                 } catch (Exception e) {
                     android.util.Log.e("LogPortal", "Runner '" + key + "' thread died", e);
@@ -312,6 +489,8 @@ public class LogcatReader implements ConfigStore.OnConfigsChangedListener {
         AtomicBoolean runFlag;
         long launchedAt;
         AtomicLong endedAt; // 0 while the runner thread is alive
+        /** Decided by logd when this runner's logcat connected; set by the probe. */
+        volatile CaptureHealth.Access access = CaptureHealth.Access.UNKNOWN;
         String description;
         String configOwner; // null for tag-runner
     }

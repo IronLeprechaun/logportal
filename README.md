@@ -38,6 +38,13 @@ Requires **Android 8.0 (API 26)** or newer.
 > Reading logcat requires the `READ_LOGS` permission, which a normal sideloaded
 > app can only get for its own process unless granted via ADB. See the in-app
 > setup for the one-time `adb` grant if you want system-wide capture.
+>
+> On Android 13+ the grant is not enough on its own: Android also asks "Allow LogPortal to
+> access all device logs?" and only while LogPortal is on screen. After a reboot the capture
+> service starts in the background, so it comes up **blind** (it only sees its own lines).
+> The app screen, the ongoing notification and `/status` say so; open LogPortal and tap
+> "Allow" to resume. `/status` reports each config as `capturing`, `quiet`, `stopped`,
+> `dormant` or `blind`.
 
 ## Using it with Forgecast
 

@@ -147,16 +147,15 @@ public class LogcatService extends Service {
         PendingIntent pi = PendingIntent.getActivity(this, 0, intent,
             PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
 
-        String configInfo = "";
-        if (configStore != null) {
-            int enabled = configStore.getEnabled().size();
-            int total = configStore.getAll().size();
-            if (total > 0) configInfo = " — " + enabled + "/" + total + " configs active";
-        }
+        // Title is what capture is really doing, not that the service exists.
+        CaptureHealth.Summary summary = reader.summary();
+        String text = summary.blind
+            ? "Tap to open LogPortal and allow log access"
+            : lineCount + " logs stored";
 
         return new NotificationCompat.Builder(this, CHANNEL_ID)
-            .setContentTitle("LogPortal active")
-            .setContentText(lineCount + " logs stored" + configInfo)
+            .setContentTitle(summary.headline)
+            .setContentText(text)
             .setSmallIcon(android.R.drawable.ic_menu_manage)
             .setContentIntent(pi)
             .setOngoing(true)
