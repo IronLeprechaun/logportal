@@ -27,17 +27,25 @@ on its own to any Android developer who's tired of losing logs.
 LogPortal is distributed as a **sideloaded debug APK** (it's not on the Play Store).
 
 1. Download the latest `LogPortal-<version>.apk` from the
-   [Releases](../../releases/latest) page onto your Android phone.
-2. Open it. You'll need to allow "install from unknown sources" for your browser
-   or file manager.
+   [Releases](../../releases/latest) page onto your Android phone, then open it.
+   You'll need to allow "install from unknown sources" for your browser or file manager.
+2. Plug the phone into the Forgecast computer by USB and unlock it. Open Forgecast
+   Settings and press **Grant log access**.
 3. On first launch, grant the battery-optimization exemption when prompted — this
    is what keeps capture alive 24/7.
 
 Requires **Android 8.0 (API 26)** or newer.
 
 > Reading logcat requires the `READ_LOGS` permission, which a normal sideloaded
-> app can only get for its own process unless granted via ADB. See the in-app
-> setup for the one-time `adb` grant if you want system-wide capture.
+> app can only get for its own process unless granted via ADB. The **Grant log
+> access** button performs that one-time grant.
+>
+> **If the button fails**, run this fallback from a computer with ADB installed
+> while the phone is connected and unlocked:
+>
+> ```text
+> adb shell pm grant com.forgecast.logportal android.permission.READ_LOGS
+> ```
 >
 > On Android 13+ the grant is not enough on its own: Android also asks "Allow LogPortal to
 > access all device logs?" and only while LogPortal is on screen. After a reboot the capture
